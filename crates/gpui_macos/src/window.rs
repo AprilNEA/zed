@@ -1038,6 +1038,7 @@ impl MacWindow {
         renderer_context: renderer::Context,
         marker: MainThreadMarker,
     ) -> Result<Self> {
+        let borderless = kind == WindowKind::PopUp && titlebar.is_none();
         autoreleasepool(|_| unsafe {
             let renderer = renderer::new_renderer(renderer_context, false, use_display_p3)?;
             let allows_automatic_window_tabbing = tabbing_identifier.is_some();
@@ -1062,6 +1063,9 @@ impl MacWindow {
                 if titlebar.appears_transparent {
                     style_mask |= NSWindowStyleMask::FullSizeContentView;
                 }
+            } else if borderless {
+                // Hiding a titled panel's titlebar still leaves an AppKit-drawn border.
+                style_mask = NSWindowStyleMask::Borderless;
             } else {
                 style_mask = NSWindowStyleMask::Titled | NSWindowStyleMask::FullSizeContentView;
             }
@@ -1120,6 +1124,9 @@ impl MacWindow {
                 screen: target_screen.as_deref()
             ];
             assert!(!native_window.is_null());
+            if borderless {
+                let () = msg_send![native_window, setHasShadow: Bool::NO];
+            }
             #[expect(
                 deprecated,
                 reason = "File-drop decoding expects a property-list array of paths; replacing NSFilenamesPboardType requires migrating both registration and decoding to file URLs"
