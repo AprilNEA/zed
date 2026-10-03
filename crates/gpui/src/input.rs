@@ -324,7 +324,7 @@ mod tests {
     use crate::{
         AnyWindowHandle, AppContext as _, FocusHandle, InteractiveElement as _, IntoElement,
         ParentElement as _, Render, Styled as _, TestAppContext, TextInputAction,
-        TextInputStateChange, canvas, div,
+        TextInputStateChange, canvas, div, inert,
     };
 
     #[gpui::test]
@@ -340,6 +340,7 @@ mod tests {
                 focus_handle: cx.focus_handle(),
                 configuration: custom,
                 accepts_text_input: true,
+                inert: false,
             }
         });
         let view = window.root(cx).unwrap();
@@ -423,6 +424,7 @@ mod tests {
             focus_handle: cx.focus_handle(),
             configuration: TextInputConfiguration::default(),
             accepts_text_input: true,
+            inert: false,
         });
         let view = window.root(cx).unwrap();
         let mut test_window = cx.test_window(window.into());
@@ -502,7 +504,41 @@ mod tests {
         );
     }
 
+    #[gpui::test]
+    fn inert_unregisters_and_restores_platform_text_input(cx: &mut TestAppContext) {
+        let window = cx.add_window(|window, cx| {
+            let focus_handle = cx.focus_handle();
+            focus_handle.focus(window, cx);
+            ConfigurationTestView {
+                focus_handle,
+                configuration: TextInputConfiguration::default(),
+                accepts_text_input: true,
+                inert: false,
+            }
+        });
+        let view = window.root(cx).unwrap();
+        let test_window = cx.test_window(window.into());
+        let handle = AnyWindowHandle::from(window);
+        for inert in [false, true, false] {
+            view.update(cx, |view, cx| {
+                view.inert = inert;
+                cx.notify();
+            });
+            cx.update_window(handle, |_, window, cx| window.draw(cx).clear(cx))
+                .unwrap();
+        }
+        assert_eq!(
+            test_window.text_input_state_changes(),
+            vec![
+                TextInputStateChange::FocusGained,
+                TextInputStateChange::FocusLost,
+                TextInputStateChange::FocusGained,
+            ]
+        );
+    }
+
     struct ConfigurationTestView {
+        inert: bool,
         focus_handle: FocusHandle,
         configuration: TextInputConfiguration,
         accepts_text_input: bool,
@@ -512,18 +548,21 @@ mod tests {
         fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             let view = cx.entity();
             let focus_handle = self.focus_handle.clone();
-            div().size_full().track_focus(&self.focus_handle).child(
-                canvas(
-                    |_, _, _| {},
-                    move |bounds, _, window, cx| {
-                        window.handle_input(
-                            &focus_handle,
-                            ElementInputHandler::new(bounds, view),
-                            cx,
-                        );
-                    },
-                )
-                .size_full(),
+            inert(
+                div().size_full().track_focus(&self.focus_handle).child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, cx| {
+                            window.handle_input(
+                                &focus_handle,
+                                ElementInputHandler::new(bounds, view),
+                                cx,
+                            );
+                        },
+                    )
+                    .size_full(),
+                ),
+                self.inert,
             )
         }
     }
