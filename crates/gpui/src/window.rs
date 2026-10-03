@@ -6775,14 +6775,7 @@ impl Window {
             cx,
         );
         if !cx.propagate_event {
-            self.finish_dispatch_key_event(
-                event,
-                Some(&keystroke),
-                input_preference,
-                dispatch_path,
-                self.context_stack(),
-                cx,
-            );
+            // An intercepted key must not reach capture handlers before propagation is checked again.
             return;
         }
 
