@@ -74,8 +74,12 @@ use std::{
 };
 
 mod native_views;
+mod popup;
+use popup::MacPopup;
 
 const WINDOW_STATE_IVAR: &CStr = c"windowState";
+const WINDOW_IS_POPUP_IVAR: &CStr = c"isAnchoredPopup";
+const WINDOW_POPUP_GRAB_IVAR: &CStr = c"popupGrab";
 
 static RESTORES_WORKSPACE_AT_LAUNCH_DEFAULT: Once = Once::new();
 
@@ -415,16 +419,18 @@ unsafe fn build_window_class(name: &CStr, superclass: &AnyClass) -> *const AnyCl
     unsafe {
         let mut decl = ClassBuilder::new(name, superclass).unwrap();
         decl.add_ivar::<*mut c_void>(WINDOW_STATE_IVAR);
+        decl.add_ivar::<Bool>(WINDOW_IS_POPUP_IVAR);
+        decl.add_ivar::<Bool>(WINDOW_POPUP_GRAB_IVAR);
         decl.add_method(sel!(dealloc), dealloc_window as extern "C" fn(_, Sel));
         native_views::add_window_methods(&mut decl);
 
         decl.add_method(
             sel!(canBecomeMainWindow),
-            yes as extern "C" fn(_, Sel) -> Bool,
+            can_become_main_window as extern "C" fn(_, Sel) -> Bool,
         );
         decl.add_method(
             sel!(canBecomeKeyWindow),
-            yes as extern "C" fn(_, Sel) -> Bool,
+            can_become_key_window as extern "C" fn(_, Sel) -> Bool,
         );
         decl.add_method(
             sel!(windowDidResize:),
@@ -714,6 +720,7 @@ struct MacWindowState {
     // The parent window if this window is a sheet (Dialog kind)
     sheet_parent: Option<*mut AnyObject>,
     native_views: native_views::NativeViews,
+    popup: Option<MacPopup>,
 }
 
 impl MacWindowState {
@@ -1038,6 +1045,14 @@ impl MacWindow {
         renderer_context: renderer::Context,
         marker: MainThreadMarker,
     ) -> Result<Self> {
+        let mut popup = match &kind {
+            WindowKind::AnchoredPopup(options) => {
+                Some(MacPopup::new(options.clone(), bounds.size, marker)?)
+            }
+            _ => None,
+        };
+        let popup_frame = popup.as_ref().map(MacPopup::frame).transpose()?;
+        let focus = popup.as_ref().map_or(focus, |popup| popup.options.grab);
         autoreleasepool(|_| unsafe {
             let renderer = renderer::new_renderer(renderer_context, false, use_display_p3)?;
             let allows_automatic_window_tabbing = tabbing_identifier.is_some();
@@ -1070,9 +1085,11 @@ impl MacWindow {
                 WindowKind::Normal => {
                     msg_send![WINDOW_CLASS, alloc]
                 }
-                // `AnchoredPopup` is rejected in `MacPlatform::open_window`, grouped here only
-                // for exhaustiveness.
-                WindowKind::PopUp | WindowKind::AnchoredPopup(_) => {
+                WindowKind::AnchoredPopup(_) => {
+                    style_mask = NSWindowStyleMask::NonactivatingPanel;
+                    msg_send![PANEL_CLASS, alloc]
+                }
+                WindowKind::PopUp => {
                     style_mask |= NSWindowStyleMask::NonactivatingPanel;
                     msg_send![PANEL_CLASS, alloc]
                 }
@@ -1099,7 +1116,7 @@ impl MacWindow {
                 .as_ref()
                 .map_or_default(|screen| screen.frame());
 
-            let window_rect = NSRect::new(
+            let mut window_rect = NSRect::new(
                 NSPoint::new(
                     screen_frame.origin.x + bounds.origin.x.as_f32() as f64,
                     screen_frame.origin.y
@@ -1110,6 +1127,12 @@ impl MacWindow {
                     bounds.size.height.as_f32() as f64,
                 ),
             );
+            if let Some(frame) = popup_frame {
+                window_rect = NSRect::new(
+                    NSPoint::new(frame.origin.x, frame.origin.y + frame.size.height),
+                    NSSize::new(frame.size.width, frame.size.height),
+                );
+            }
 
             let native_window: *mut AnyObject = msg_send![
                 native_window,
@@ -1120,6 +1143,7 @@ impl MacWindow {
                 screen: target_screen.as_deref()
             ];
             assert!(!native_window.is_null());
+            set_popup_ivars(&*native_window, popup.is_some(), focus);
             #[expect(
                 deprecated,
                 reason = "File-drop decoding expects a property-list array of paths; replacing NSFilenamesPboardType requires migrating both registration and decoding to file URLs"
@@ -1227,6 +1251,7 @@ impl MacWindow {
                     accesskit_adapter: None,
                     sheet_parent: None,
                     native_views: native_views::NativeViews::default(),
+                    popup: None,
                 })
             });
             let mut window = Self(state, marker, view_link);
@@ -1323,8 +1348,11 @@ impl MacWindow {
                         native_window,
                         setAnimationBehavior: NSWindowAnimationBehavior::UtilityWindow
                     ];
-                    let _: () = msg_send![native_window, setCollectionBehavior: NSWindowCollectionBehavior::CanJoinAllSpaces
-                            | NSWindowCollectionBehavior::FullScreenAuxiliary];
+                    let mut behavior = NSWindowCollectionBehavior::FullScreenAuxiliary;
+                    if kind == WindowKind::PopUp {
+                        behavior |= NSWindowCollectionBehavior::CanJoinAllSpaces;
+                    }
+                    let _: () = msg_send![native_window, setCollectionBehavior: behavior];
                 }
                 WindowKind::Dialog => {
                     if !main_window.is_null() {
@@ -1372,6 +1400,19 @@ impl MacWindow {
                         }
                     }
                 }
+            }
+
+            if let Some(mut popup) = popup.take() {
+                popup.observe(&window.0)?;
+                if show {
+                    // SAFETY: Both windows are live on the main thread. The parent predates
+                    // the popup, so this cannot form a cycle. Attaching also shows the child.
+                    popup.parent.addChildWindow_ordered(
+                        &*native_window.cast::<NSWindow>(),
+                        NSWindowOrderingMode::Above,
+                    );
+                }
+                window.0.lock().popup = Some(popup);
             }
 
             if focus && show {
@@ -1530,6 +1571,11 @@ impl PlatformWindow for MacWindow {
 
     fn resize(&mut self, size: Size<Pixels>) {
         let this = self.0.lock();
+        if this.popup.is_some() {
+            drop(this);
+            popup::reposition(&Rc::downgrade(&self.0), Some(size));
+            return;
+        }
         let window = this.native_window;
         let closed = this.closed.clone();
         this.foreground_executor
@@ -1860,12 +1906,22 @@ impl PlatformWindow for MacWindow {
         let lock = self.0.lock();
         let window = lock.native_window;
         let view = lock.native_view.as_ptr();
+        let parent = lock.popup.as_ref().map(|popup| popup.parent.clone());
         let closed = lock.closed.clone();
         let executor = lock.foreground_executor.clone();
         executor
             .spawn(async move {
                 if !closed.load(Ordering::Acquire) {
                     let window = unsafe { &*window.cast::<NSWindow>() };
+                    if let Some(parent) = parent
+                        && window.parentWindow().is_none()
+                    {
+                        // SAFETY: This is the retained parent resolved when the popup was
+                        // created. Attaching a previously hidden popup cannot form a cycle.
+                        unsafe {
+                            parent.addChildWindow_ordered(window, NSWindowOrderingMode::Above)
+                        };
+                    }
                     if !window.isVisible() {
                         let view = unsafe { &*view.cast::<NSView>() };
                         view.setNeedsDisplay(true);
@@ -2723,8 +2779,35 @@ unsafe fn drop_window_state(object: &AnyObject) {
     }
 }
 
-extern "C" fn yes(_: &AnyObject, _: Sel) -> Bool {
-    Bool::YES
+unsafe fn set_popup_ivars(window: &AnyObject, is_popup: bool, grab: bool) {
+    unsafe {
+        let class = window.class();
+        for (name, value) in [
+            (WINDOW_IS_POPUP_IVAR, is_popup),
+            (WINDOW_POPUP_GRAB_IVAR, grab),
+        ] {
+            let ivar = class.instance_variable(name).expect("GPUI popup ivar");
+            *ivar.load_ptr::<Bool>(window) = Bool::new(value);
+        }
+    }
+}
+
+fn popup_ivar(window: &AnyObject, name: &CStr) -> bool {
+    let ivar = window
+        .class()
+        .instance_variable(name)
+        .expect("GPUI popup ivar");
+    // SAFETY: GPUI installs this ivar on the class and sets it before AppKit can query focus.
+    // Reading it directly avoids relocking MacWindowState during a window operation.
+    unsafe { ivar.load::<Bool>(window) }.as_bool()
+}
+
+extern "C" fn can_become_main_window(this: &AnyObject, _: Sel) -> Bool {
+    Bool::new(!popup_ivar(this, WINDOW_IS_POPUP_IVAR))
+}
+
+extern "C" fn can_become_key_window(this: &AnyObject, _: Sel) -> Bool {
+    Bool::new(!popup_ivar(this, WINDOW_IS_POPUP_IVAR) || popup_ivar(this, WINDOW_POPUP_GRAB_IVAR))
 }
 
 extern "C" fn dealloc_window(this: &AnyObject, _: Sel) {
@@ -2935,14 +3018,14 @@ extern "C" fn handle_key_event(
     };
 
     let run_callback = |event: PlatformInput| -> Bool {
+        let is_escape = matches!(&event, PlatformInput::KeyDown(event)
+            if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified());
         let mut callback = window_state.as_ref().lock().event_callback.take();
-        let handled: Bool = if let Some(callback) = callback.as_mut() {
-            (!callback(event).propagate).to_objc()
-        } else {
-            Bool::NO
-        };
+        let handled = callback
+            .as_mut()
+            .is_some_and(|callback| !callback(event).propagate);
         window_state.as_ref().lock().event_callback = callback;
-        handled
+        Bool::new(handled || (is_escape && popup::dismiss_on_escape(&window_state)))
     };
 
     match event {
@@ -3530,15 +3613,33 @@ extern "C" fn window_should_close(this: &AnyObject, _: Sel, _: *mut AnyObject) -
 
 extern "C" fn close_window(this: &AnyObject, _: Sel) {
     unsafe {
-        let (close_callback, simple_fullscreen_state) = {
+        let (close_callback, simple_fullscreen_state, popup) = {
             let window_state = get_window_state(this);
             let mut lock = window_state.as_ref().lock();
             lock.closed.store(true, Ordering::Release);
             (
                 lock.close_callback.take(),
                 lock.simple_fullscreen_state.take(),
+                lock.popup.take(),
             )
         };
+
+        // SAFETY: This callback belongs to a live GPUI NSWindow on the main thread.
+        let window = &*(this as *const AnyObject).cast::<NSWindow>();
+        if let Some(children) = window.childWindows() {
+            for child in children.to_vec().into_iter().rev() {
+                let pointer = Retained::as_ptr(&child).cast_mut().cast();
+                if is_gpui_window(pointer) {
+                    child.close();
+                }
+            }
+        }
+        let parent = window.parentWindow();
+        let restore_focus = window.isKeyWindow();
+        if let Some(parent) = parent.as_ref() {
+            parent.removeChildWindow(window);
+        }
+        drop(popup);
 
         if simple_fullscreen_state.is_some() {
             pop_simple_fullscreen_presentation_options();
@@ -3549,6 +3650,22 @@ extern "C" fn close_window(this: &AnyObject, _: Sel) {
         }
 
         let _: () = msg_send![super(this, class!(NSWindow)), close];
+        if restore_focus && let Some(parent) = parent {
+            let pointer = Retained::as_ptr(&parent).cast_mut().cast();
+            if is_gpui_window(pointer)
+                && !get_window_state(&*pointer)
+                    .lock()
+                    .closed
+                    .load(Ordering::Acquire)
+                && {
+                    let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+                    let active: Bool = msg_send![app, isActive];
+                    active.as_bool()
+                }
+            {
+                parent.makeKeyWindow();
+            }
+        }
     }
 }
 
@@ -3857,13 +3974,18 @@ extern "C" fn do_command_by_selector(this: &AnyObject, _: Sel, _: Sel) {
     let mut event_callback = lock.event_callback.take();
     drop(lock);
 
-    if let Some((keystroke, callback)) = keystroke.zip(event_callback.as_mut()) {
-        let handled = (callback)(PlatformInput::KeyDown(KeyDownEvent {
-            keystroke,
-            is_held: false,
-            prefer_character_input: false,
-        }));
-        state.as_ref().lock().do_command_handled = Some(!handled.propagate);
+    if let Some(keystroke) = keystroke {
+        let is_escape = keystroke.key == "escape" && !keystroke.modifiers.modified();
+        let handled = event_callback.as_mut().is_some_and(|callback| {
+            !callback(PlatformInput::KeyDown(KeyDownEvent {
+                keystroke,
+                is_held: false,
+                prefer_character_input: false,
+            }))
+            .propagate
+        });
+        let handled = handled || (is_escape && popup::dismiss_on_escape(&state));
+        state.as_ref().lock().do_command_handled = Some(handled);
     }
 
     state.as_ref().lock().event_callback = event_callback;
