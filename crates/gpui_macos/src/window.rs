@@ -540,7 +540,13 @@ unsafe fn build_window_class(name: &CStr, superclass: &AnyClass) -> *const AnyCl
             toggle_tab_bar as extern "C" fn(_, Sel, *mut AnyObject),
         );
 
-        decl.register()
+        let class = decl.register();
+        // SAFETY: Both callers register NSWindow subclasses, and AccessKit remains linked
+        // for the process lifetime. AppKit must resolve the content view's virtual focus.
+        accesskit_macos::add_focus_forwarder_to_window_class(
+            name.to_str().expect("GPUI window class names are ASCII"),
+        );
+        class
     }
 }
 
