@@ -1,3 +1,5 @@
+# Modified by AprilNEA for GPUI Alloy. Patch records: https://github.com/AprilNEA/gpui-alloy/blob/main/ALLOY.md
+
 """Build a tiny variable test font: one wght axis, one visible glyph whose
 outline and advance both change with weight. Deterministic, no external data."""
 from fontTools.fontBuilder import FontBuilder

@@ -1,3 +1,5 @@
+// Modified by AprilNEA for GPUI Alloy. Patch records: https://github.com/AprilNEA/gpui-alloy/blob/main/ALLOY.md
+
 #[cfg(target_os = "macos")]
 fn main() -> anyhow::Result<()> {
     macos::run()
