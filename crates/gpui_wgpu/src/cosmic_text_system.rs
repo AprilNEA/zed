@@ -324,7 +324,9 @@ impl CosmicTextSystemState {
             primary_family_name: first_family.0.clone().into(),
             stretch: face.stretch,
             style: face.style,
-            weight: face.weight,
+            // A variable face reports its default weight; shape with the instance's weight
+            // so advances match the outlines the rasterizer draws.
+            weight: Weight(loaded_font.weight.0 as u16),
             features: loaded_font.features.clone(),
             fallback_chain: Arc::clone(&loaded_font.user_fallback_chain),
         })
@@ -2112,6 +2114,41 @@ mod tests {
             "wght=900 should paint more ink than wght=100, \
              got {black_ink} vs {thin_ink} (sizes {black_size:?} and {thin_size:?})"
         );
+    }
+
+    /// Layout must use the same instance as the rasterizer, or bold glyphs are painted
+    /// at the regular advances. The test font's `A` advance is 500 units at wght 100
+    /// and 700 units at wght 900, at 1000 units per em.
+    #[test]
+    fn variable_font_lays_out_at_the_requested_weight() {
+        let text_system = CosmicTextSystem::new_without_system_fonts("GpuiVarTest");
+        text_system
+            .add_fonts(vec![Cow::Borrowed(VAR_TEST)])
+            .unwrap();
+        let text = "AAAA";
+        for (weight, expected_width) in [
+            (gpui::FontWeight::THIN, 64.0),
+            (gpui::FontWeight::BLACK, 89.6),
+        ] {
+            let font_id = text_system
+                .font_id(&weighted("GpuiVarTest", weight))
+                .unwrap();
+            let layout = text_system.layout_line(
+                text,
+                gpui::px(32.0),
+                &[FontRun {
+                    len: text.len(),
+                    font_id,
+                }],
+            );
+            assert!(
+                (f32::from(layout.width) - expected_width).abs() < 0.01,
+                "wght={} laid out {:?}, expected {expected_width}px",
+                weight.0,
+                layout.width,
+            );
+            assert!(layout.runs.iter().all(|run| run.font_id == font_id));
+        }
     }
 
     /// The reported shape of #60155: a static primary with a variable family in
